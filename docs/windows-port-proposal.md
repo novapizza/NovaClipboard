@@ -9,6 +9,7 @@
 - Pull the platform-independent logic out of the macOS app into a **`NovaCore` Swift package** (Foundation only, no AppKit or SwiftData). This change is macOS-only and doesn't change behaviour.
 - Build the Windows app **natively in C# on .NET 10 (LTS) with WinUI 3**, published with **Native AOT**.
 - Don't share code across languages. The Windows engine is a hand port of `NovaCore`, and both are kept in line by **shared JSON test cases** that each platform's test suite runs.
+- Close the macOS gaps listed in [Finding GAP](#finding-gap) first, so the Windows port doesn't copy them.
 
 ## Decisions needed from the owner
 
@@ -126,3 +127,46 @@ AOT mainly lowers background memory use and keeps the keyboard hook reliable. Fo
 3. Write shared JSON test cases from current macOS behaviour.
 4. Prototype the riskiest Windows parts first: the Win+V hook, pasting into admin windows, and caret position.
 5. Build the Windows UI and storage on top of a C# port of the engine, with the shared test cases running in CI.
+
+## Finding GAP
+
+A review of the current macOS app (v0.6.0), done alongside this proposal. These gaps matter for macOS today and should be closed before the Windows port, because the port copies the same rules.
+
+### Verdict
+
+Solid engineering, still a beta product. Data safety, privacy and performance are handled well. The gaps are a missing core feature (search), no automated tests on pull requests, no plan for future database changes, and a few edge cases in the paste path.
+
+### What is already solid
+
+- **Data safety:** the move off the shared `default.store` checks the tables, runs a `quick_check`, matches item counts and copies every external blob before deleting anything. Save errors are logged and rolled back. A second running instance quits.
+- **Privacy:** respects the "don't record this" clipboard types from password managers, ships a pre-filled blocklist, and never logs clipboard contents.
+- **Performance:** image conversion, hashing and disk writes run off the main thread. Image size is capped, the panel loads at most 200 rows, and user regexes are capped by length and time.
+- **Edge cases:** spreadsheet text wins over its rendered picture; screenshots are detected by EXIF data, not the localized filename; the quick-paste default avoids ⌘⇧3/4/5.
+- **Operations:** signed and notarized releases, Sparkle updates, Export Diagnostics, separate Debug app data, en/vi localization.
+
+### Gaps, most serious first
+
+| # | Gap | Impact | Where |
+|---|---|---|---|
+| 1 | **No search in the history panel** | The first thing users try once history grows; every competitor, including Windows Win+V, has it. | `Features/History/HistoryPanelView.swift` |
+| 2 | **No database migration plan** | No versioned schema; if the store fails to open, the app shows an alert and quits, every launch, with no "reset history" option. A future model change SwiftData can't migrate automatically would brick existing installs. | `App/AppDelegate.swift` (`setupModelContainer`) |
+| 3 | **"Max items" slider deletes history while dragging** | Each slider step evicts immediately; sliding to 1 by accident permanently deletes all unpinned items, with no confirmation. The cap is also low (100). | `Features/Settings/SettingsView.swift` |
+| 4 | **Paste path clears the clipboard before checking anything** | The clipboard is cleared before the item is validated (missing image file → empty clipboard) and before the Accessibility check (with "restore" on, the original is lost). The 500 ms restore and the screenshot mirror don't check `changeCount`, so a copy made in that window is overwritten. | `Services/PasteEngine.swift`, `AppDelegate.ingestScreenshot` |
+| 5 | **No CI on pull requests** | `release.yml` is the only workflow and runs no tests; the 51 tests only run locally. | `.github/workflows/` |
+| 6 | **Rich text not captured** | Only plain text is saved; copying from Word, Pages or a web page loses formatting. Windows' built-in history keeps it. | `Services/ClipboardMonitor.swift` |
+| 7 | Smaller items | A hotkey that fails to register is only logged, not shown to the user. The retention sweep saves after every single deletion. CLAUDE.md says the quick-paste default is ⌘⇧; the code uses ⌘⌥. | `Services/HotKeyManager.swift`, `AppDelegate.runRetentionSweep`, `CLAUDE.md` |
+
+### Test coverage
+
+Pure logic is well tested (store, transforms, checksum, monitor priority, migration). There are no tests for the paste order of operations, the panel's keyboard and multi-select logic, or the settings bindings, which is where gaps 3 and 4 sit. The `NovaCore` extraction above makes most of this testable.
+
+### Recommended fixes
+
+1. Reorder the paste path: validate, check permission, then clear; check `changeCount` before restoring.
+2. Add a GitHub Actions workflow that builds and runs tests on every PR.
+3. Add a versioned schema and migration plan now, while there is one version; replace the quit-only alert with "Reset history" and "Quit".
+4. Apply "Max items" only when the slider is released, confirm before deleting more than a few items, and raise the cap to about 500–1000.
+5. Add search to the panel (filter as you type over preview and content).
+6. Capture rich text (RTF/HTML) alongside plain text.
+
+Fixes 1–4 are about a day of work and remove most of the reliability risk. Fixes 5–6 are what make the app competitive, and both are required to replace Win+V on Windows.
